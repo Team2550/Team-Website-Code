@@ -1,0 +1,77 @@
+name: Deploy WordPress theme to DreamHost
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'wp-content/themes/skynet2550/**'
+      - '.github/workflows/deploy-dreamhost.yml'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview changes without uploading files
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dreamhost-skynet2550
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Sync theme over SSH
+        shell: bash
+        env:
+          DREAMHOST_HOST: ${{ vars.DREAMHOST_HOST }}
+          DREAMHOST_USER: ${{ vars.DREAMHOST_USER }}
+          DREAMHOST_PORT: ${{ vars.DREAMHOST_PORT || '22' }}
+          DREAMHOST_THEME_PATH: ${{ vars.DREAMHOST_THEME_PATH }}
+          DREAMHOST_SSH_KEY: ${{ secrets.DREAMHOST_SSH_KEY }}
+          DREAMHOST_KNOWN_HOSTS: ${{ secrets.DREAMHOST_KNOWN_HOSTS }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          if [[ ! "$DREAMHOST_HOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ||
+                ! "$DREAMHOST_USER" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ||
+                ! "$DREAMHOST_PORT" =~ ^[0-9]{1,5}$ ||
+                ! "$DREAMHOST_THEME_PATH" =~ ^(/[a-zA-Z0-9_.-]+)+/wp-content/themes/skynet2550$ ||
+                "$DREAMHOST_THEME_PATH" =~ /\.{1,2}/ ||
+                -z "$DREAMHOST_SSH_KEY" || -z "$DREAMHOST_KNOWN_HOSTS" ]]; then
+            echo "::error::Set the DreamHost SSH variables, absolute skynet2550 theme path, and SSH secrets."
+            exit 1
+          fi
+
+          deploy_dir="$(mktemp -d "$RUNNER_TEMP/dreamhost.XXXXXXXX")"
+          trap 'rm -rf -- "$deploy_dir"' EXIT
+          umask 077
+          printf '%s\n' "$DREAMHOST_SSH_KEY" > "$deploy_dir/key"
+          printf '%s\n' "$DREAMHOST_KNOWN_HOSTS" > "$deploy_dir/known_hosts"
+
+          ssh_options=(
+            -p "$DREAMHOST_PORT"
+            -i "$deploy_dir/key"
+            -o "UserKnownHostsFile=$deploy_dir/known_hosts"
+            -o StrictHostKeyChecking=yes
+            -o BatchMode=yes
+            -o IdentitiesOnly=yes
+            -o ConnectTimeout=15
+          )
+          remote="$DREAMHOST_USER@$DREAMHOST_HOST"
+          ssh "${ssh_options[@]}" "$remote" "test -d '$DREAMHOST_THEME_PATH' && test -w '$DREAMHOST_THEME_PATH'"
+
+          rsync_options=(--recursive --times --delay-updates --itemize-changes --exclude=.DS_Store)
+          if [[ "$DRY_RUN" == true ]]; then
+            rsync_options+=(--dry-run)
+          fi
+          printf -v remote_shell '%q ' ssh "${ssh_options[@]}"
+          rsync "${rsync_options[@]}" -e "$remote_shell" \
+            wp-content/themes/skynet2550/ "$remote:$DREAMHOST_THEME_PATH/"
